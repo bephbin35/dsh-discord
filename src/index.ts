@@ -51,6 +51,7 @@ import { collectImages, createSafeImageDownloadPort } from './features/image-col
 import { collectFiles, stripAttachedFileBlocks } from './features/file-collection.js'
 import { createHttpFetchPort } from './features/image-download.js'
 import { startLiveRender } from './stream/live.js'
+import { prepareOutboundImages, uploadOutboundImages } from './features/outbound-images.js'
 import type { ChannelBinding, ThreadBinding } from './state/records.js'
 import type { PolicyTable } from './policy/authorization.js'
 import { planWorkspaceChannel, workspaceChannelName, type ChannelBindingState } from './features/workspace-channel.js'
@@ -1338,6 +1339,29 @@ export function apply(ctx: Context, config: Config = DEFAULT_DISCORD_SETTINGS): 
       // into the Discord thread on top of the user's own upload.
       echoRedact: text => stripAttachedFileBlocks(text),
       permissionLineCopy: () => ({ line: presetKey => copy.permissionSystemLine(permissionPresetLabel(presetKey, copy)) }),
+      prepareImages: async (text) => {
+        const prepared = await prepareOutboundImages(text)
+        for (const skipped of prepared.skipped) {
+          rpcLog('discord_outbound_image_skipped', { path: skipped.path, reason: skipped.reason })
+        }
+        return { text: prepared.text, images: prepared.images }
+      },
+      sendImages: async ({ channelId, images }) => {
+        const token = (await resolveDiscordBotToken(credentials)) ?? ''
+        if (token === '') {
+          rpcLog('discord_outbound_image_send_failed', { channelId, reason: 'missing-token' })
+          return { outcome: 'failed' }
+        }
+        const uploaded = await uploadOutboundImages({ channelId, images, token })
+        if (uploaded.outcome === 'completed') return { outcome: 'completed' }
+        rpcLog('discord_outbound_image_send_failed', {
+          channelId,
+          outcome: uploaded.outcome,
+          ...('status' in uploaded ? { status: uploaded.status } : {}),
+          detail: uploaded.detail,
+        })
+        return { outcome: 'failed' }
+      },
       onQueueSnapshot: (sessionId, items) => {
         // An empty snapshot means the queue drained: drop the cache entry
         // instead of holding one map slot per session ever seen.

@@ -8,7 +8,12 @@
 
 import { describe, expect, it } from 'vitest'
 
-import { startLiveRender, type LiveDeliveryPort, type LiveFrame } from '../src/stream/live.js'
+import {
+  startLiveRender,
+  type LiveDeliveryPort,
+  type LiveFrame,
+  type LiveOutboundImage,
+} from '../src/stream/live.js'
 
 function createDelivery(sendOutcomes: Array<'completed' | 'unknown' | 'failed'> = []) {
   const calls: Array<{ kind: 'send' | 'edit' | 'typing' | 'rename' | 'delete'; channelId: string; messageId?: string; content?: string }> = []
@@ -95,6 +100,11 @@ async function drive(frames: LiveFrame[], options: {
   userEchoCopy?: () => { label: string; nonText: string; truncated: string }
   /** Permission system-line copy provider (16.62). */
   permissionLineCopy?: () => { line: (preset: string) => string }
+  prepareImages?: (text: string) => Promise<{ text: string; images: readonly LiveOutboundImage[] }>
+  sendImages?: (request: { channelId: string; images: readonly LiveOutboundImage[] }) => Promise<
+    | { outcome: 'completed' }
+    | { outcome: 'failed' }
+  >
 }): Promise<Array<{ kind: 'send' | 'edit' | 'typing' | 'rename' | 'delete'; channelId: string; messageId?: string; content?: string }>> {
   const { delivery, calls } = options.delivery !== undefined
     ? { delivery: options.delivery, calls: [] }
@@ -123,6 +133,8 @@ async function drive(frames: LiveFrame[], options: {
     ...(options.userEchoCopy === undefined ? {} : { userEchoCopy: options.userEchoCopy }),
     ...(options.echoRedact === undefined ? {} : { echoRedact: options.echoRedact }),
     ...(options.permissionLineCopy === undefined ? {} : { permissionLineCopy: options.permissionLineCopy }),
+    ...(options.prepareImages === undefined ? {} : { prepareImages: options.prepareImages }),
+    ...(options.sendImages === undefined ? {} : { sendImages: options.sendImages }),
   })
   await gate
   await new Promise(resolve => { setTimeout(resolve, 10) })
@@ -164,6 +176,39 @@ describe('live render', () => {
     expect(edits.length).toBeGreaterThanOrEqual(1)
     expect(edits.at(-1)?.content).toBe('Hello world')
     expect(threadCalls.filter(call => call.kind === 'typing').length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('finalizes prepared local-image captions and uploads the images afterwards', async () => {
+    const uploads: Array<{ channelId: string; images: readonly LiveOutboundImage[] }> = []
+    const calls = await drive([
+      sessionEvent('sess-1', 'turn/start', { turn: 1 }),
+      sessionEvent('sess-1', 'step/start', { turn: 1, step: 1 }),
+      sessionEvent('sess-1', 'assistant/chunk', {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'text-delta', index: 0, text: '成品 ![預覽](G:/AI/DSH/a.png)' },
+      }),
+      sessionEvent('sess-1', 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '成品 ![預覽](G:/AI/DSH/a.png)' }] },
+      }),
+    ], {
+      threadForSession: () => 'thread-1',
+      prepareImages: (text) => Promise.resolve({
+        text: text.replace('![預覽](G:/AI/DSH/a.png)', '🖼️ 預覽'),
+        images: [{ filename: 'a.png', contentType: 'image/png', data: new Uint8Array([1, 2]) }],
+      }),
+      sendImages: (request) => {
+        uploads.push(request)
+        return Promise.resolve({ outcome: 'completed' })
+      },
+    })
+    const finalEdit = calls.filter(call => call.kind === 'edit').at(-1)
+    expect(finalEdit?.content).toBe('成品 🖼️ 預覽')
+    expect(uploads).toHaveLength(1)
+    expect(uploads[0]?.channelId).toBe('thread-1')
+    expect(uploads[0]?.images[0]?.filename).toBe('a.png')
   })
 
   it('finalizes the authoritative message exactly once with continuation overflow', async () => {

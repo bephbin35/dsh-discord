@@ -65,6 +65,13 @@ export interface LiveDeliveryPort {
   >
 }
 
+/** One image ready to upload as a Discord attachment. */
+export interface LiveOutboundImage {
+  filename: string
+  contentType: string
+  data: Uint8Array
+}
+
 export interface LiveRenderDeps {
   frames: (signal: AbortSignal) => AsyncIterable<unknown>
   threadForSession: (sessionId: string) => string | undefined
@@ -109,6 +116,17 @@ export interface LiveRenderDeps {
    * change). Unset: permission/preset records never render (16.62).
    */
   permissionLineCopy?: () => { line: (presetLabel: string) => string }
+  /**
+   * Optional outbound local-image seam: prepare rewrites assistant Markdown
+   * that references local images into captions plus image payloads; send
+   * uploads those payloads to the thread after the answer is finalized.
+   * Unset keeps the pre-existing text-only behavior.
+   */
+  prepareImages?: (text: string) => Promise<{ text: string; images: readonly LiveOutboundImage[] }>
+  sendImages?: (request: { channelId: string; images: readonly LiveOutboundImage[] }) => Promise<
+    | { outcome: 'completed' }
+    | { outcome: 'failed' }
+  >
   /** Turn ownership release on turn/end; `info` carries the consumed watermark. */
   onTurnEnded?: (sessionId: string, info?: { threadId: string; renderedSeq: number }) => void
 }
@@ -650,7 +668,7 @@ export function startLiveRender(deps: LiveRenderDeps): {
         // and post the answer as a duplicate second message (16.39). The
         // step fence is read post-settle for the same reason.
         const pendingFlush = Promise.resolve(runtime.headFlush).catch(() => undefined)
-        void pendingFlush.then((inFlightHead) => {
+        void pendingFlush.then(async (inFlightHead) => {
           const finalizedStepSeq = runtime.stepSeq
           const finalizer = createAnswerFinalizer({
             delivery: {
@@ -680,11 +698,30 @@ export function startLiveRender(deps: LiveRenderDeps): {
             },
             headMessageId: inFlightHead ?? runtime.headMessageId ?? '',
           })
+          let prepared: { text: string; images: readonly LiveOutboundImage[] } = { text, images: [] }
+          if (deps.prepareImages !== undefined) {
+            try {
+              prepared = await deps.prepareImages(text)
+            } catch (cause: unknown) {
+              deps.log?.('discord_live_image_prepare_failed', { threadId, cause: String(cause) })
+            }
+          }
           // The fallback is the neutral English literal: production always
           // wires the localized provider, and a Chinese-only fallback would
           // leak into English threads (same rule as queueSummary above).
-          const finalText = text + ANSWER_MARKER(interrupted, deps.interruptedMarker?.() ?? '*(interrupted)*')
-          return finalizer.finalize(finalText)
+          const finalText = prepared.text + ANSWER_MARKER(interrupted, deps.interruptedMarker?.() ?? '*(interrupted)*')
+          const result = await finalizer.finalize(finalText)
+          if (result.outcome !== 'skipped' && prepared.images.length > 0 && deps.sendImages !== undefined) {
+            try {
+              const sentImages = await deps.sendImages({ channelId: threadId, images: prepared.images })
+              if (sentImages.outcome !== 'completed') {
+                deps.log?.('discord_live_image_send_failed', { threadId, count: prepared.images.length })
+              }
+            } catch (cause: unknown) {
+              deps.log?.('discord_live_image_send_failed', { threadId, cause: String(cause) })
+            }
+          }
+          return result
         }).then(result => {
           // A partial finalize means the answer tail was never delivered;
           // surface it — silently dropping the suffix is the worst outcome.
